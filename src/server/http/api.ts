@@ -26,13 +26,19 @@ export function errorBody(error: unknown) {
 }
 
 // Per-IP limit through the RATE_LIMIT binding. Counts are per Cloudflare location and approximate.
-// IPv6 uses the /64 prefix so one host cannot rotate addresses. Without the binding (local dev) it is a no-op.
 export function rateLimit(scope: string): MiddlewareHandler<HonoEnv> {
   return async (c, next) => {
-    const ip = c.req.header("cf-connecting-ip") ?? "unknown";
-    const key = `${scope}:${ip.includes(":") ? ip.split(":").slice(0, 4).join(":") : ip}`;
-    const outcome = await c.env.RATE_LIMIT?.limit({ key });
-    if (outcome && !outcome.success) throw new AppError(429, "errors.rate_limited");
+    const outcome = await c.env.RATE_LIMIT.limit({ key: `${scope}:${ipKey(c.req.header("cf-connecting-ip") ?? "")}` });
+    if (!outcome.success) throw new AppError(429, "errors.rate_limited");
     await next();
   };
+}
+
+// An IPv6 host usually owns a whole /64, so count its first four groups. "::" must be expanded
+// first, otherwise 2001:db8::1 and 2001:db8::2 would land on different keys.
+function ipKey(ip: string) {
+  if (!ip.includes(":")) return ip;
+  const [head, tail] = ip.split("::").map((part) => (part ? part.split(":") : []));
+  const groups = tail ? [...head, ...Array<string>(8 - head.length - tail.length).fill("0"), ...tail] : head;
+  return groups.slice(0, 4).join(":");
 }

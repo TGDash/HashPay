@@ -1,36 +1,13 @@
-import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
-import { Hono } from "hono";
-import { errorBody, rateLimit } from "@/server/http/api";
+import { createApp } from "@/server/http/app";
 import { confirmLoginPin, consumeLoginPin, createLoginChallenge } from "@/server/services/auth/pin";
 import { signSession, verifySession } from "@/server/services/auth/session";
-import type { AppEnv, HonoEnv } from "@/server/types/env";
+import type { AppEnv } from "@/server/types/env";
+import { sqliteEnv } from "./sqlite";
 
 // Real SQLite so the PIN SQL (json_extract, RETURNING) is exercised as D1 would run it.
-function testEnv() {
-  const sqlite = new DatabaseSync(":memory:");
-  sqlite.exec("CREATE TABLE configs (key TEXT PRIMARY KEY, value TEXT, blob BLOB, updated_at INTEGER NOT NULL)");
-  return {
-    APP_SECRET: "test-secret",
-    DB: {
-      prepare(sql: string) {
-        let values: Array<string | number | null> = [];
-        return {
-          bind(...args: Array<string | number | null>) {
-            values = args;
-            return this;
-          },
-          async first() {
-            return sqlite.prepare(sql).get(...values) ?? null;
-          },
-          async run() {
-            const result = sqlite.prepare(sql).run(...values);
-            return { meta: { changes: Number(result.changes) } };
-          },
-        };
-      },
-    },
-  } as unknown as AppEnv;
+function testEnv(extra: Partial<AppEnv> = {}) {
+  return sqliteEnv({ APP_SECRET: "test-secret", ...extra }).env;
 }
 
 describe("jwt session", () => {
@@ -74,21 +51,29 @@ describe("web login pin", () => {
 
     await expect(consumeLoginPin(env, "123456", challenge)).resolves.toMatchObject({ id: 123 });
   });
+});
 
-  it("limits PIN requests per client IP without touching the PIN record", async () => {
-    const env = { ...testEnv(), RATE_LIMIT: { limit: async ({ key }: { key: string }) => (keys.push(key), { success: keys.length <= 1 }) } };
+describe("rate limit", () => {
+  it("limits PIN login and public payment checks per client IP", async () => {
     const keys: string[] = [];
-    const app = new Hono<HonoEnv>();
-    app.onError((error, c) => {
-      const { body, status } = errorBody(error);
-      return c.json(body, status as never);
-    });
-    app.use("*", rateLimit("login"));
-    app.get("/", (c) => c.json({ ok: true }));
+    // Allows only the first request, so every later route must answer 429 from the limiter.
+    const env = testEnv({ RATE_LIMIT: { limit: async ({ key }) => (keys.push(key), { success: keys.length === 1 }) } });
+    const app = createApp();
+    const check = (ip: string) => app.request("/api/checkout/missing/check", { headers: { "cf-connecting-ip": ip }, method: "POST" }, env);
 
-    const headers = { "cf-connecting-ip": "2001:db8:1:2:3:4:5:6" };
-    await expect(app.request("/", { headers }, env).then((r) => r.status)).resolves.toBe(200);
-    await expect(app.request("/", { headers }, env).then((r) => r.status)).resolves.toBe(429);
-    expect(keys).toEqual(["login:2001:db8:1:2", "login:2001:db8:1:2"]);
+    const created = await app.request("/api/admin/session/pin", {
+      body: JSON.stringify({ pin: "123456" }),
+      headers: { "cf-connecting-ip": "2001:db8:1:2:3:4:5:6", "content-type": "application/json" },
+      method: "POST",
+    }, env);
+    expect(created.status).toBe(200);
+    const { challenge } = await created.json() as { challenge: string };
+
+    const polled = await app.request(`/api/admin/session/pin/123456?challenge=${challenge}`, { headers: { "cf-connecting-ip": "2001:db8:1:2::9" } }, env);
+    const checked = [await check("2001:db8::1"), await check("2001:db8::2"), await check("203.0.113.7")];
+    expect([polled, ...checked].map((response) => response.status)).toEqual([429, 429, 429, 429]);
+    await expect(checked[0].json()).resolves.toEqual({ error: { key: "errors.rate_limited", params: {} } });
+    // Every address in one /64 shares a key, however "::" compresses it.
+    expect(keys).toEqual(["login:2001:db8:1:2", "login:2001:db8:1:2", "check:2001:db8:0:0", "check:2001:db8:0:0", "check:203.0.113.7"]);
   });
 });

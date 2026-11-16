@@ -1,5 +1,5 @@
 import { nextTick, onBeforeUnmount, onMounted, ref } from "vue";
-import { api } from "@/app/api";
+import { ApiError, api } from "@/app/api";
 import { appT } from "@/app/i18n";
 import { copyText, type CopyMessage } from "@/app/utils/clipboard";
 
@@ -78,6 +78,8 @@ export function useSessionLogin(options: {
       status.value = appT("login.pin_success");
       options.onAuthenticated();
     } catch (error) {
+      // Two login tabs on one IP can exceed the limit; skip this tick instead of giving up.
+      if (error instanceof ApiError && error.status === 429) return;
       stopPolling();
       status.value = error instanceof Error ? error.message : appT("login.pin_check_failed");
     }

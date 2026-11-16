@@ -9,8 +9,8 @@ export interface AppEnv {
   APP_SECRET?: string;
   ASSETS?: Fetcher;
   DB: D1Database;
-  RATE_LIMIT?: RateLimit;
   QUEUE_NOTIFY?: QueueBinding<Record<string, unknown>>;
+  RATE_LIMIT: RateLimit;
   TGBOT_TOKEN?: string;
 }
 

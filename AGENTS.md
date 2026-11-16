@@ -96,7 +96,7 @@ HashPay/
 - `ASSETS`：Workers Assets，目录 `dist`，SPA fallback。
 - `DB`：D1 数据库，迁移目录 `src/server/db/d1/migrations`。
 - `QUEUE_NOTIFY`：通知投递队列。
-- `RATE_LIMIT`：按 IP 限流，用于 PIN 登录、订单查账等公开接口（10 次 / 10 秒）。
+- `RATE_LIMIT`：按 IP 限流，用于 PIN 登录、订单查账等公开接口（8 次 / 10 秒）。
 - Cron：`* * * * *`。
 
 环境变量：
@@ -144,7 +144,7 @@ D1 初始 schema 在 `src/server/db/d1/migrations/0001_init.sql`，后续迁移�
 - 浏览器 PIN 登录走 `/api/admin/session/pin` 创建 challenge，再由管理员在 Bot 中发送 `/login <pin>` 确认。
 - Session Cookie 名称为 `hashpay_session`，JWT 由 `APP_SECRET` 签名，有效期 7 天；无效或过期的 Token 返回 401 `errors.session_invalid`。
 - PIN 比较和消费在一条 SQL 内完成（`DELETE ... RETURNING`），确认过的 PIN 只能签发一次 Session，不再记录错误次数。
-- `/api/admin/session/pin` 的两个接口由 `RATE_LIMIT` Workers Rate Limiting 按客户端 IP 限流（IPv6 取 /64），超限返回 429 `errors.rate_limited`。不按 PIN 计数，避免攻击者锁死管理员的浏览器登录。
+- `/api/admin/session/pin` 的两个接口由 `RATE_LIMIT` Workers Rate Limiting 按客户端 IP 限流，超限返回 429 `errors.rate_limited`。不按 PIN 计数，避免攻击者锁死管理员的浏览器登录；前端轮询遇到 429 跳过这一轮，不停止登录。
 - Admin 路由在 setup/session 之后统一 `requireAdmin()` 保护。
 
 ### 商户 API 和建单
@@ -171,7 +171,7 @@ D1 初始 schema 在 `src/server/db/d1/migrations/0001_init.sql`，后续迁移�
 ### 支付确认
 
 - 自动检查入口：`checkOrderPayment()` 和 Cron 扫描待支付订单。
-- 浏览器和 Telegram 的“我已完成付款/检查付款”只触发一次服务端查账，不提交或信任浏览器交易候选。这些公开入口走 `checkPublicOrderPayment()`，每个订单每 10 秒最多触发一次 provider 查询；后台手动检查和 Cron 走 `checkOrderPayment()`，不限流。
+- 浏览器和 Telegram 的“我已完成付款/检查付款”只触发一次服务端查账，不提交或信任浏览器交易候选。这些公开入口走 `checkPublicOrderPayment()`，每个订单每 10 秒最多触发一次 provider 查询；浏览器入口 `/api/checkout/:orderId/check` 另外按 IP 走 `RATE_LIMIT`（Telegram 回调只有订单级限制）。后台手动检查和 Cron 走 `checkOrderPayment()`，不限流。
 - OKPay 回调只是触发器：验签后按 `unique_id` 找到订单，再通过 OKPay API 查询确认，不信任回调里的金额和状态。
 - 服务端查账：`server/payments/driver.ts` 根据 `snapshot.driver` 派发 provider，并只使用 provider 从链上、交易所或钱包 API 拉取的数据匹配订单。
 - 当前自动查账 provider 包括 TRC20、EVM、TON、Aptos、Solana、Binance Pay、OKX；OKPay 主要走回调/创建返回流程。
