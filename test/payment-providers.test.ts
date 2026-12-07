@@ -5,6 +5,8 @@ import { okx } from "@/server/payments/providers/okx";
 import type { PaymentChannel } from "@/server/payments/channels";
 import type { Order } from "@/server/services/orders/repository";
 import { aptosAssets, evmAssets, solanaAssets, tonAssets, trc20Assets } from "@/shared/payments";
+import { aptosPrimaryStore } from "@/shared/aptos";
+import { solanaTokenAccount } from "@/shared/solana";
 import type { PaymentSnapshot } from "@/shared/types/domain";
 
 afterEach(() => {
@@ -518,6 +520,36 @@ describe("Aptos provider", () => {
     })).resolves.toMatchObject({ matches: [{ orderId: "order", txid: "12345" }], status: "ok" });
   });
 
+  it("derives the primary store address like the Aptos framework", () => {
+    // A mainnet USDC holder and its primary store as reported by the indexer (is_primary = true).
+    expect(aptosPrimaryStore(
+      "0x704370ac6f54975f14c54e36a68dbb2899fa7061b3436fe508267334c84611c0",
+      aptosAssets.usdc.contract,
+    )).toBe("0x8f67dc33876c3a3c1f6ab9468cf624c9e316c25f4019b918562938ac4eb44fa6");
+  });
+
+  it("asks the indexer only for deposits into the merchant's primary store", async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => json({ data: { fungible_asset_activities: [] } }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await checkPayment({ channel: channel({ address, driver: "aptos" }), fastConfirm: false, orders: [order(snapshot)] });
+
+    const body = JSON.parse(String(fetchMock.mock.calls[0]![1]!.body)) as { query: string; variables: { stores: string[] } };
+    expect(body.query).toContain("storage_id: { _in: $stores }");
+    expect(body.variables.stores).toEqual([aptosPrimaryStore(address, aptosAssets.usdc.contract)]);
+  });
+
+  it("rejects a deposit into a secondary store that merely names the merchant as owner", async () => {
+    const store = "0x2222222222222222222222222222222222222222222222222222222222222222";
+    vi.stubGlobal("fetch", vi.fn(async () => json({ data: { fungible_asset_activities: [aptosTx({ address, store })] } })));
+
+    await expect(checkPayment({
+      channel: channel({ address, driver: "aptos" }),
+      fastConfirm: false,
+      orders: [order(snapshot)],
+    })).resolves.toMatchObject({ matches: [], status: "ok" });
+  });
+
   it("rejects fake Aptos assets", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => json({ data: { fungible_asset_activities: [aptosTx({ address, asset: "0xfake" })] } })));
 
@@ -531,13 +563,12 @@ describe("Aptos provider", () => {
 
 describe("Solana provider", () => {
   const address = "9xQeWvG816bUx9EPfM4DRhWSYFxmM2GiwjL6jS6qQW2";
-  const account = "TokenAccount11111111111111111111111111111111";
+  const account = solanaTokenAccount(address, solanaAssets.usdc.contract);
   const snapshot = payment({ address, amount: 5.25, currency: "usdc", driver: "solana" });
 
   it("matches Solana SPL token transfers by mint and token account", async () => {
     const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as { method?: string };
-      if (body.method === "getTokenAccountsByOwner") return json({ result: { value: [{ pubkey: account }] } });
       if (body.method === "getSignaturesForAddress") return json({ result: [{ blockTime: 120, signature: "solana-paid" }] });
       if (body.method === "getTransaction") return json({ result: solanaTx({ account }) });
       return json({ result: null });
@@ -552,21 +583,49 @@ describe("Solana provider", () => {
     expect(new Set(fetchMock.mock.calls.map((call) => String(call[0])))).toEqual(new Set(["https://public.rpc.solanavibestation.com/"]));
   });
 
-  it("checks the token-account API without reading transaction history", async () => {
-    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => json({ result: { value: [] } }));
+  it("checks the endpoint with one cheap call on the associated token account", async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => json({ result: [] }));
     vi.stubGlobal("fetch", fetchMock);
 
     await expect(checkChannel(channel({ address, assets: ["usdc"], driver: "solana" }))).resolves.toEqual({ status: "ok" });
 
     const body = JSON.parse(String((fetchMock.mock.calls[0]?.[1] as RequestInit | undefined)?.body ?? "{}"));
-    expect(body.method).toBe("getTokenAccountsByOwner");
+    expect(body.method).toBe("getSignaturesForAddress");
+    expect(body.params[0]).toBe(account);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("derives the associated token account like the SPL programs", () => {
+    // A mainnet USDC account and its owner, as listed in a transaction's postTokenBalances.
+    expect(solanaTokenAccount("7g2JJNwgAXYK2utGeqxGzkngpcdNShDPtKDc2PT9LEb7", solanaAssets.usdc.contract))
+      .toBe("BwYyUpQAB8rS5fKAsjGK2t6KGBZRFDPLBGwVnL5wfZU2");
+  });
+
+  it("scans only the associated token account and bounds transaction lookups", async () => {
+    const signatures = Array.from({ length: 60 }, (_, index) => ({ blockTime: 120, signature: `dust-${index % 50}` }));
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { method?: string; params?: unknown[] };
+      if (body.method === "getSignaturesForAddress") return json({ result: signatures });
+      if (body.method === "getTransaction") return json({ result: solanaTx({ account, type: "approve" }) });
+      return json({ result: null });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(checkPayment({
+      channel: channel({ address, driver: "solana" }),
+      fastConfirm: false,
+      orders: [order(snapshot)],
+    })).resolves.toMatchObject({ matches: [], status: "ok" });
+
+    const methods = fetchMock.mock.calls.map((call) => JSON.parse(String(call[1]?.body ?? "{}")) as { method: string; params: unknown[] });
+    expect(methods.some((call) => call.method === "getTokenAccountsByOwner")).toBe(false);
+    expect(methods.filter((call) => call.method === "getSignaturesForAddress").map((call) => call.params[0])).toEqual([account]);
+    expect(methods.filter((call) => call.method === "getTransaction")).toHaveLength(40);
   });
 
   it("rejects Solana instructions that are not SPL transfers", async () => {
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as { method?: string };
-      if (body.method === "getTokenAccountsByOwner") return json({ result: { value: [{ pubkey: account }] } });
       if (body.method === "getSignaturesForAddress") return json({ result: [{ blockTime: 120, signature: "solana-approve" }] });
       if (body.method === "getTransaction") return json({ result: solanaTx({ account, type: "approve" }) });
       return json({ result: null });
@@ -582,7 +641,6 @@ describe("Solana provider", () => {
   it("rejects Solana transfers with a different mint", async () => {
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as { method?: string };
-      if (body.method === "getTokenAccountsByOwner") return json({ result: { value: [{ pubkey: account }] } });
       if (body.method === "getSignaturesForAddress") return json({ result: [{ blockTime: 120, signature: "solana-fake" }] });
       if (body.method === "getTransaction") return json({ result: solanaTx({ account, mint: solanaAssets.usdt.contract }) });
       return json({ result: null });
@@ -598,7 +656,6 @@ describe("Solana provider", () => {
   it("ignores failed Solana signatures before fetching the transaction", async () => {
     const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as { method?: string };
-      if (body.method === "getTokenAccountsByOwner") return json({ result: { value: [{ pubkey: account }] } });
       if (body.method === "getSignaturesForAddress") {
         return json({
           result: [{
@@ -624,7 +681,6 @@ describe("Solana provider", () => {
   it("ignores Solana transfers from failed transactions", async () => {
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as { method?: string };
-      if (body.method === "getTokenAccountsByOwner") return json({ result: { value: [{ pubkey: account }] } });
       if (body.method === "getSignaturesForAddress") return json({ result: [{ blockTime: 120, err: null, signature: "solana-failed" }] });
       if (body.method === "getTransaction") {
         return json({ result: solanaTx({ account, err: { InstructionError: [0, "InvalidAccountData"] } }) });
@@ -650,7 +706,7 @@ describe("Solana provider", () => {
 
     expect(result.status).toBe("error");
     expect(result.error).toContain("public.rpc.solanavibestation.com");
-    expect(result.error).toContain("getTokenAccountsByOwner");
+    expect(result.error).toContain("getSignaturesForAddress");
     expect(result.error).toContain("HTTP 403 forbidden");
   });
 
@@ -1151,11 +1207,12 @@ function tonTx(input: Partial<{ aborted: boolean; hash: string }> = {}) {
   };
 }
 
-function aptosTx(input: { address: string; asset?: string; type?: string }) {
+function aptosTx(input: { address: string; asset?: string; store?: string; type?: string }) {
   return {
     amount: "4200000",
     asset_type: input.asset ?? aptosAssets.usdc.contract,
     owner_address: input.address,
+    storage_id: input.store ?? aptosPrimaryStore(input.address, input.asset ?? aptosAssets.usdc.contract),
     transaction_timestamp: "1970-01-01T00:02:00Z",
     transaction_version: "12345",
     type: input.type ?? "0x1::fungible_asset::Deposit",

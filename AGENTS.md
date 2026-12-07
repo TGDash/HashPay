@@ -162,7 +162,8 @@ D1 初始 schema 在 `src/server/db/d1/migrations/0001_init.sql`，后续迁移�
 2. `checkoutData()` 用一次 `rateContext()` 为所有通道生成候选金额。
 3. 用户选择资产/网络后，`selectCheckoutPayment()` 随机选择可用通道，并写入 `orders.payment` 快照。
 4. 已写入的 `payment.amount` 是固定应付金额；除非用户重新选择网络/币种，不应随汇率变化。
-5. `uniqueAmount()` 按收款地址和资产避让：同一 driver 下地址相同的通道共用一个金额空间，避开其他未过期订单的相同金额。
+5. `uniqueAmount()` 按收款地址和资产避让：同一 driver 下地址相同的通道共用一个金额空间，避开其他未过期订单的相同金额；已过期订单的金额在 `latePaymentSeconds`（30 分钟）内仍然保留，不会立刻分配给别的订单。
+5a. 快照写入 `assignedAt`（金额分配时间），查账窗口从 `max(createdAt, assignedAt)` 开始，后来重新选择的订单不会匹配分配之前的转账。`PUT /api/checkout/:orderId/payment` 按 IP 走 `RATE_LIMIT`。
 6. 快照写入带状态条件（`setOrderPayment` 只写 `pending`，`refreshOrderPaymentWindow` 只写 `pending` / `expired`），已付订单的快照不会被覆盖。
 7. 前端 `Pay.vue` 展示订单状态、二维码/地址、倒计时、支付成功返回和人工审核入口。
 
@@ -176,7 +177,10 @@ D1 初始 schema 在 `src/server/db/d1/migrations/0001_init.sql`，后续迁移�
 - 服务端查账：`server/payments/driver.ts` 根据 `snapshot.driver` 派发 provider，并只使用 provider 从链上、交易所或钱包 API 拉取的数据匹配订单。
 - 当前自动查账 provider 包括 TRC20、EVM、TON、Aptos、Solana、Binance Pay、OKX；OKPay 主要走回调/创建返回流程。
 - 交易所查账以收款通道的 `address` 作为 Binance ID / OKX UID，API Key、Secret、Passphrase 等细节放在 `PaymentData` / `credentials` 内。
-- 确认支付统一调用 `markPaid()`，写入 `payment.tx`，更新订单为 `paid`，并创建 notify。
+- 确认支付统一调用 `markPaid()`，写入 `payment.tx`，更新订单为 `paid`，并创建 notify。`markPaid()` 接受 `pending` 和 `expired` 订单：Cron 会继续扫描过期不超过 `latePaymentSeconds` 的订单，窗口内发出但较晚才被看到的转账记到原订单，而不是留给之后拿到相同金额的订单。
+- 扫描失败不会直接把通道置为 `error`：`recordScan()` 先跑一次该通道的健康检查，健康检查也失败才置为 `error`，避免外部制造的扫描失败（大量粉尘转账、公共节点限流）把通道从收银台隐藏。
+- Aptos 只认商户 primary fungible store（`aptosPrimaryStore()`，`sha3_256(owner || metadata || 0xFC)`）收到的存款；第三方可以为任意 owner 创建可自行提走的 store。
+- Solana 只扫描商户的关联代币账户（`solanaTokenAccount()`），每次扫描最多 40 次 `getTransaction`；第三方可以为任意 owner 创建额外的代币账户。
 - 人工确认入口在后台订单详情，`confirmedBy` 为 `admin`。
 
 ### 商户通知

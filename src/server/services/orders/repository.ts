@@ -109,11 +109,16 @@ export async function queryOrdersPage(env: AppEnv, input: { page?: number; pageS
   return { page, pageSize, rows: rows.map(order), total: count?.count ?? 0 };
 }
 
+// A transfer sent inside an order's window can reach a provider API after the order expired. Orders
+// stay scannable, and their amount stays reserved, for this long after expiry, so a late transfer
+// pays the order it was meant for instead of a later order that is handed the same amount.
+export const latePaymentSeconds = 30 * 60;
+
 export async function listPendingChannelOrders(env: AppEnv, payway: number) {
   return (await all<OrderRow>(
     env,
-    "SELECT * FROM orders WHERE status = 'pending' AND expire_at > ? AND payway = ? AND json_extract(payment, '$.driver') IS NOT NULL ORDER BY created_at ASC",
-    now(),
+    "SELECT * FROM orders WHERE status IN ('pending', 'expired') AND expire_at > ? AND payway = ? AND json_extract(payment, '$.driver') IS NOT NULL ORDER BY created_at ASC",
+    now() - latePaymentSeconds,
     payway,
   )).map(order);
 }
@@ -121,8 +126,8 @@ export async function listPendingChannelOrders(env: AppEnv, payway: number) {
 export async function listPendingPaymentOrders(env: AppEnv, limit = 20) {
   return (await all<OrderRow>(
     env,
-    "SELECT * FROM orders WHERE status = 'pending' AND expire_at > ? AND json_extract(payment, '$.driver') IS NOT NULL ORDER BY created_at ASC LIMIT ?",
-    now(),
+    "SELECT * FROM orders WHERE status IN ('pending', 'expired') AND expire_at > ? AND json_extract(payment, '$.driver') IS NOT NULL ORDER BY created_at ASC LIMIT ?",
+    now() - latePaymentSeconds,
     Math.min(Math.max(Number(limit) || 20, 1), 200),
   )).map(order);
 }

@@ -391,14 +391,14 @@ function checkoutEnv(options: {
         if (sql.includes("json_extract(payment, '$.driver')") && sql.includes("payway = ?")) {
           const [currentTime, payway] = values;
           return Array.from(orders.values())
-            .filter((order) => order.status === "pending")
+            .filter((order) => order.status === "pending" || order.status === "expired")
             .filter((order) => Number(order.expire_at) > Number(currentTime))
             .filter((order) => order.payway === payway);
         }
-        if (sql.includes("FROM orders WHERE status = 'pending'")) {
+        if (sql.includes("FROM orders WHERE status IN ('pending', 'expired')")) {
           const [currentTime, driver, orderId] = values;
           return Array.from(orders.values())
-            .filter((order) => order.status === "pending")
+            .filter((order) => order.status === "pending" || order.status === "expired")
             .filter((order) => Number(order.expire_at) > Number(currentTime))
             .filter((order) => JSON.parse(String(order.payment)).driver === driver)
             .filter((order) => order.id !== orderId)
@@ -474,7 +474,7 @@ function scheduledCheckEnv(paymentStatus = "enabled") {
     DB: db({
       all(sql) {
         if (sql.includes("FROM payments")) return [paymentRow(100, trc20Snapshot, paymentStatus)];
-        if (sql.includes("FROM orders WHERE status = 'pending'")) return Array.from(orders.values());
+        if (sql.includes("FROM orders WHERE status IN ('pending', 'expired')")) return Array.from(orders.values());
         return [];
       },
       first(sql, values) {

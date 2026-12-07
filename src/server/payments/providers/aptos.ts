@@ -3,6 +3,7 @@ import type { PaymentCheckInput } from "@/server/payments/driver";
 import { paymentMatches } from "@/server/payments/match";
 import { fetchJson } from "@/server/utils/http";
 import { unitAmount } from "@/shared/amount";
+import { aptosAddress, aptosPrimaryStore } from "@/shared/aptos";
 import { aptosAssets, key } from "@/shared/payments";
 import type { TxCandidate } from "@/shared/types/domain";
 import type { PaymentSnapshot } from "@/shared/types/domain";
@@ -41,16 +42,19 @@ async function transactions(input: PaymentCheckInput) {
 }
 
 async function activities(address: string, assets: string[], createdAt: number, expireAt: number) {
-  const contracts = assets.map((asset) => aptosAssets[asset]?.contract).filter(Boolean);
+  const contracts = assets.map((asset) => aptosAssets[asset]?.contract).filter((contract): contract is string => Boolean(contract));
   if (!contracts.length) return [];
+  const stores = contracts.map((contract) => aptosPrimaryStore(address, contract)).filter(Boolean);
+  if (!stores.length) return [];
   const rows = await graphql<{
     fungible_asset_activities?: Array<Record<string, unknown>>;
   }>(`
-    query($owner: String!, $assets: [String!], $start: timestamp!, $end: timestamp!) {
+    query($owner: String!, $assets: [String!], $stores: [String!], $start: timestamp!, $end: timestamp!) {
       fungible_asset_activities(
         where: {
           owner_address: { _eq: $owner }
           asset_type: { _in: $assets }
+          storage_id: { _in: $stores }
           transaction_timestamp: { _gte: $start, _lte: $end }
           type: { _in: ["0x1::fungible_asset::Deposit", "0x1::fungible_asset::DepositEvent"] }
           is_transaction_success: { _eq: true }
@@ -63,6 +67,7 @@ async function activities(address: string, assets: string[], createdAt: number, 
         transaction_timestamp
         transaction_version
         owner_address
+        storage_id
         type
       }
     }
@@ -71,6 +76,7 @@ async function activities(address: string, assets: string[], createdAt: number, 
     end: iso(expireAt),
     owner: address,
     start: iso(createdAt),
+    stores,
   });
   return (rows.fungible_asset_activities ?? []).map(tx);
 }
@@ -78,13 +84,17 @@ async function activities(address: string, assets: string[], createdAt: number, 
 function match(snapshot: PaymentSnapshot, tx: TxCandidate, created: number, expire: number) {
   const asset = key(snapshot.currency);
   const token = aptosAssets[asset];
+  if (!token) return null;
+  const raw = tx.raw as Record<string, unknown>;
   const valid = Boolean(tx.hash)
     && tx.timestamp >= created
     && tx.timestamp <= expire
-    && depositTypes.includes(String((tx.raw as Record<string, unknown>).type ?? ""))
+    && depositTypes.includes(String(raw.type ?? ""))
     && key(tx.currency) === asset
-    && (!token || contract(tx.raw) === token.contract)
-    && snapshot.address === tx.to;
+    && contract(tx.raw) === token.contract
+    && snapshot.address === tx.to
+    // The query already filters on the primary store; checked again so a widened query cannot credit a foreign store.
+    && aptosAddress(raw.storage_id) === aptosPrimaryStore(snapshot.address ?? "", token.contract);
   return valid ? tx.amount : null;
 }
 

@@ -50,6 +50,9 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@noble/curves": "^2.5.0",
+    "@noble/hashes": "^2.5.0",
+    "@scure/base": "^2.4.0",
     "decimal.js": "^10.6.0",
     "grammy": "^1.44.0",
     "hono": "^4.10.7",

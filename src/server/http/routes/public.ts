@@ -28,7 +28,7 @@ app.get("/api/state", async (c) => c.json(await appState(c.env)));
 
 app.get("/api/checkout/:orderId", checkoutJson((c) => checkoutData(c.env, String(c.req.param("orderId") ?? ""))));
 app.get("/api/checkout/:orderId/status", checkoutJson((c) => checkoutStatus(c.env, String(c.req.param("orderId") ?? ""))));
-app.put("/api/checkout/:orderId/payment", checkoutJson(async (c) => {
+app.put("/api/checkout/:orderId/payment", rateLimit("select"), checkoutJson(async (c) => {
   const body = (await c.req.json()) as { asset?: string; network?: string };
   return selectCheckoutPayment(c.env, String(c.req.param("orderId") ?? ""), String(body.asset ?? ""), String(body.network ?? ""));
 }));

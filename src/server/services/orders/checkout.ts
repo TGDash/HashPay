@@ -2,8 +2,8 @@ import { all, getConfig, jsonParseObject, now, run } from "@/server/db";
 import { AppError } from "@/server/http/api";
 import { getMerchant } from "@/server/services/merchants";
 import { assignPayment, checkPayment, createPayment, paymentOptions } from "@/server/payments/driver";
-import { findPayment, listPayments, recordCheck, type PaymentChannel } from "@/server/payments/channels";
-import { getOrder, listPendingChannelOrders, listPendingPaymentOrders, publicOrder, refreshOrderPaymentWindow, setOrderPayment } from "@/server/services/orders/repository";
+import { findPayment, listPayments, recordScan, type PaymentChannel } from "@/server/payments/channels";
+import { getOrder, latePaymentSeconds, listPendingChannelOrders, listPendingPaymentOrders, publicOrder, refreshOrderPaymentWindow, setOrderPayment } from "@/server/services/orders/repository";
 import { createNotify } from "@/server/services/orders/notifications";
 import { notifyPayment, notifyReview } from "@/server/services/telegram/notify";
 import { clearReviewImage, saveReview } from "@/server/services/orders/review";
@@ -82,11 +82,11 @@ async function selectPayment(env: AppEnv, order: Order, asset: string, network: 
   const channel = channels[crypto.getRandomValues(new Uint32Array(1))[0] % channels.length];
   const rate = await rateContext(env);
   const amount = await uniqueAmount(env, channel, order.id, targetAsset, payAmount(order.amount, order.currency, targetAsset, rate));
+  const ts = now();
   const snapshot = preserveEzfpContext(
     order.payment,
-    await createPayment(channel, order, assignPayment(channel, amount, targetAsset)),
+    { ...await createPayment(channel, order, assignPayment(channel, amount, targetAsset)), assignedAt: ts },
   );
-  const ts = now();
   const saved = refreshWindow
     ? await refreshOrderPaymentWindow(env, order.id, channel.id, snapshot, rate.settings.timeout, ts)
     : await setOrderPayment(env, order.id, channel.id, snapshot, ts);
@@ -95,12 +95,13 @@ async function selectPayment(env: AppEnv, order: Order, asset: string, network: 
 }
 
 // Amounts are reserved per receiving address and asset, not per channel row: two channels
-// may share one address, and a payment is attributed only by address + amount.
+// may share one address, and a payment is attributed only by address + amount. An expired order
+// keeps its amount for latePaymentSeconds, while its own late transfer can still arrive.
 async function uniqueAmount(env: AppEnv, channel: PaymentChannel, orderId: string, asset: string, amount: number) {
   const rows = await all<{ id: string; payment: string }>(
     env,
-    "SELECT id, payment FROM orders WHERE status = 'pending' AND expire_at > ? AND json_extract(payment, '$.driver') = ? AND id <> ?",
-    now(),
+    "SELECT id, payment FROM orders WHERE status IN ('pending', 'expired') AND expire_at > ? AND json_extract(payment, '$.driver') = ? AND id <> ?",
+    now() - latePaymentSeconds,
     channel.driver,
     orderId,
   );
@@ -134,11 +135,12 @@ export async function markPaid(env: AppEnv, order: Order, tx: PaymentTxInput) {
     },
   };
   const ts = now();
-  // Only an admin may confirm an expired order. A transaction pays at most one order: the
-  // NOT EXISTS guard and the unique (driver, txid) index both reject a second claim.
+  // An expired order can still be paid: by an admin, or by the scheduled scan when its transfer was
+  // made inside the order's window but seen late (see latePaymentSeconds). A transaction pays at
+  // most one order: the NOT EXISTS guard and the unique (driver, txid) index both reject a second claim.
   const result = await run(
     env,
-    `UPDATE orders SET status = 'paid', payment = ?, driver = ?, txid = ?, paid_at = ?, updated_at = ? WHERE id = ? AND status IN (${manual ? "'pending', 'expired'" : "'pending'"}) AND NOT EXISTS (SELECT 1 FROM orders claimed WHERE claimed.driver = ? AND claimed.txid = ?)`,
+    "UPDATE orders SET status = 'paid', payment = ?, driver = ?, txid = ?, paid_at = ?, updated_at = ? WHERE id = ? AND status IN ('pending', 'expired') AND NOT EXISTS (SELECT 1 FROM orders claimed WHERE claimed.driver = ? AND claimed.txid = ?)",
     JSON.stringify(paidPayment),
     driver,
     txid,
@@ -216,13 +218,14 @@ async function checkLoadedOrder(env: AppEnv, order: Order) {
   const snapshot = jsonParseObject<PaymentSnapshot>(order.payment, {} as PaymentSnapshot);
   if (!snapshot.driver) throw new AppError(400, "errors.payment_not_selected");
   const settings = await systemSettings(env);
+  const channel = order.payway ? await findPayment(env, order.payway) : null;
   const result = await checkPayment({
-    channel: order.payway ? await findPayment(env, order.payway) ?? undefined : undefined,
+    channel: channel ?? undefined,
     fastConfirm: settings.fastConfirm,
     orders: await scanOrders(env, order, snapshot, settings.dynamicMatch),
     tolerance: toleranceOf(settings),
   });
-  if (order.payway) await recordCheck(env, order.payway, result);
+  await recordScan(env, channel, result);
   if (result.status === "error") throw new AppError(502, "errors.payment_check_failed", { detail: result.error ?? "unknown" });
   const match = result.matches.find((item) => item.orderId === order.id);
   if (match) {
@@ -269,7 +272,7 @@ export async function checkPendingPayments(env: AppEnv) {
       orders: items.map((item) => checkOrder(item.order, item.snapshot)),
       tolerance: toleranceOf(settings),
     });
-    await recordCheck(env, payway, result);
+    await recordScan(env, channel, result);
     if (result.status === "error") continue;
     for (const match of result.matches) {
       const item = items.find((entry) => entry.order.id === match.orderId);
@@ -289,9 +292,11 @@ async function scanOrders(env: AppEnv, order: Order, snapshot: PaymentSnapshot, 
   return orders.some((item) => item.id === order.id) ? orders : [checkOrder(order, snapshot), ...orders];
 }
 
+// The window starts when the order was handed its amount, not when it was created: an order that
+// re-selects later must not match a transfer someone made before that amount was assigned to it.
 function checkOrder(order: Order, snapshot: PaymentSnapshot) {
   return {
-    createdAt: order.createdAt,
+    createdAt: Math.max(order.createdAt, Number(snapshot.assignedAt) || 0),
     expireAt: order.expireAt,
     id: order.id,
     snapshot,

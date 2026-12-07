@@ -106,6 +106,19 @@ export async function checkChannels(env: AppEnv, status?: Payment["status"]) {
   return errors;
 }
 
+// A failed scan alone does not hide a channel from checkout: what a scan reads can be inflated by
+// outsiders (dust transfers to a public address) and shared public endpoints rate-limit. The channel
+// is marked as an error only when its own health check fails as well.
+export async function recordScan(env: AppEnv, channel: PaymentChannel | null | undefined, result: CheckResult) {
+  if (!channel) return;
+  if (result.status === "ok") {
+    await recordCheck(env, channel.id, result);
+    return;
+  }
+  console.error("payments:scan_failed", channel.id, result.error);
+  await recordCheck(env, channel.id, await checkChannel(channel));
+}
+
 export async function recordCheck(env: AppEnv, id: number, result: CheckResult) {
   const time = now();
   await run(

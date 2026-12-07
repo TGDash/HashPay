@@ -4,6 +4,7 @@ import { paymentMatches } from "@/server/payments/match";
 import { fetchText, host, reason } from "@/server/utils/http";
 import { unitAmount } from "@/shared/amount";
 import { key, solanaAssets } from "@/shared/payments";
+import { solanaTokenAccount } from "@/shared/solana";
 import type { PaymentSnapshot, TxCandidate } from "@/shared/types/domain";
 
 export const solana = { check, scan };
@@ -14,6 +15,9 @@ const tokenPrograms = new Set([
   "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
 ]);
 const transferTypes = new Set(["transfer", "transferChecked"]);
+// Upper bound on getTransaction calls per scan, so dust sent to the account cannot exhaust the
+// Worker's subrequest budget or the RPC rate limit.
+const maxTransactionsPerScan = 40;
 
 type Commitment = "confirmed" | "finalized";
 type Instruction = {
@@ -37,7 +41,7 @@ type Transaction = {
 async function check(channel: PaymentChannel) {
   const asset = channel.assets.map(key).find((item) => solanaAssets[item]);
   if (!asset) throw new Error("Solana asset is not configured");
-  await tokenAccounts(channel.address, solanaAssets[asset]!.contract, "finalized");
+  await rpc("getSignaturesForAddress", [solanaTokenAccount(channel.address, solanaAssets[asset]!.contract), { commitment: "finalized", limit: 1 }]);
 }
 
 async function scan(input: PaymentCheckInput) {
@@ -50,35 +54,29 @@ async function transactions(input: PaymentCheckInput) {
   const expireAt = Math.max(...input.orders.map((order) => order.expireAt));
   const commitment: Commitment = input.fastConfirm ? "confirmed" : "finalized";
   const txs: TxCandidate[] = [];
+  const seen = new Set<string>();
   for (const asset of new Set(input.orders.map((order) => key(order.snapshot.currency)))) {
     const token = solanaAssets[asset];
     if (!token) continue;
-    for (const account of await tokenAccounts(owner, token.contract, commitment)) {
-      const signatures = await rpc<Array<{ blockTime?: number | null; err?: unknown; signature: string }>>("getSignaturesForAddress", [
-        account,
-        { commitment, limit: 50 },
+    // Only the associated token account: it is fixed by owner and mint, so outsiders cannot add to it.
+    const account = solanaTokenAccount(owner, token.contract);
+    const signatures = await rpc<Array<{ blockTime?: number | null; err?: unknown; signature: string }>>("getSignaturesForAddress", [
+      account,
+      { commitment, limit: 50 },
+    ]);
+    for (const row of signatures) {
+      if (row.err || !row.blockTime || row.blockTime < createdAt || row.blockTime > expireAt || seen.has(row.signature)) continue;
+      if (seen.size >= maxTransactionsPerScan) break;
+      seen.add(row.signature);
+      const tx = await rpc<Transaction | null>("getTransaction", [
+        row.signature,
+        { commitment, encoding: "jsonParsed", maxSupportedTransactionVersion: 0 },
       ]);
-      for (const row of signatures) {
-        if (row.err || !row.blockTime || row.blockTime < createdAt || row.blockTime > expireAt) continue;
-        const tx = await rpc<Transaction | null>("getTransaction", [
-          row.signature,
-          { commitment, encoding: "jsonParsed", maxSupportedTransactionVersion: 0 },
-        ]);
-        if (!tx?.transaction || tx.meta?.err != null) continue;
-        txs.push(...candidates(tx, { account, asset, decimals: token.decimals, mint: token.contract, owner, signature: row.signature }));
-      }
+      if (!tx?.transaction || tx.meta?.err != null) continue;
+      txs.push(...candidates(tx, { account, asset, decimals: token.decimals, mint: token.contract, owner, signature: row.signature }));
     }
   }
   return txs;
-}
-
-async function tokenAccounts(owner: string, mint: string, commitment: Commitment) {
-  const payload = await rpc<{ value: Array<{ pubkey: string }> }>("getTokenAccountsByOwner", [
-    owner,
-    { mint },
-    { commitment, encoding: "jsonParsed" },
-  ]);
-  return payload.value.map((item) => item.pubkey);
 }
 
 function candidates(tx: Transaction, input: { account: string; asset: string; decimals: number; mint: string; owner: string; signature: string }) {

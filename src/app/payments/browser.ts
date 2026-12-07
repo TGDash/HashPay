@@ -1,4 +1,5 @@
 import { sameAmount, unitAmount } from "@/shared/amount";
+import { aptosPrimaryStore } from "@/shared/aptos";
 import { aptosAssets, evmAssets, key, tonAssets, trc20Assets } from "@/shared/payments";
 import { trc20Candidate, trxCandidate, type TronGridNativeTx, type TronGridTokenTx } from "@/shared/trongrid";
 import type { TxCandidate } from "@/shared/types/domain";
@@ -184,17 +185,19 @@ async function aptos(payment: ProbePayment, order: ProbeOrder) {
   const address = String(payment.address || "");
   const asset = key(payment.currency);
   const token = aptosAssets[asset];
-  if (!address || !token) return [];
+  const store = token ? aptosPrimaryStore(address, token.contract) : "";
+  if (!address || !token || !store) return [];
   const payload = await json<{ data?: { fungible_asset_activities?: unknown[] } }>("https://api.mainnet.aptoslabs.com/v1/graphql", {
     body: JSON.stringify({
       query: `
-        query($owner: String!, $assets: [String!], $start: timestamp!, $end: timestamp!) {
+        query($owner: String!, $assets: [String!], $store: String!, $start: timestamp!, $end: timestamp!) {
           fungible_asset_activities(
             where: {
               owner_address: { _eq: $owner }
               asset_type: { _in: $assets }
+              storage_id: { _eq: $store }
               transaction_timestamp: { _gte: $start, _lte: $end }
-              type: { _eq: "deposit" }
+              type: { _in: ["0x1::fungible_asset::Deposit", "0x1::fungible_asset::DepositEvent"] }
               is_transaction_success: { _eq: true }
             }
             order_by: { transaction_timestamp: desc }
@@ -213,6 +216,7 @@ async function aptos(payment: ProbePayment, order: ProbeOrder) {
         end: new Date(Math.max(0, Number(order.expireAt ?? 0)) * 1000).toISOString(),
         owner: address,
         start: new Date(Math.max(0, Number(order.createdAt ?? 0)) * 1000).toISOString(),
+        store,
       },
     }),
     headers: { "content-type": "application/json" },
