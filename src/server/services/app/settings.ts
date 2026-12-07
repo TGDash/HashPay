@@ -33,6 +33,13 @@ const cryptoSymbols: Record<string, string> = {
 
 const defaultTimeoutMinutes = 5;
 
+const stableAssets = new Set(["USD", "USDC", "USDT"]);
+// A volatile asset is not quoted from a price older than this. The compiled-in defaults and a price
+// cached while the rate APIs fail can sit far above the market, which lets customers underpay by
+// the difference. Prices sync hourly and are retried every five minutes while any is overdue.
+const maxAssetRateAgeSeconds = 2 * 3600;
+const assetRefreshAfterSeconds = 65 * 60;
+
 export interface SystemSettings {
   currency: string;
   dynamicMatch: boolean;
@@ -44,6 +51,8 @@ export interface SystemSettings {
 }
 
 export interface MarketRates {
+  // Last successful fetch per volatile asset; missing means the price was never fetched.
+  assetSyncedAt?: Record<string, number>;
   assetUSD: Record<string, number>;
   fiatPerUSD: Record<string, number>;
   messageKey?: string;
@@ -140,7 +149,28 @@ export function orderCurrency(value: unknown) {
   throw new AppError(400, "errors.currency_invalid");
 }
 
+function volatileAsset(currency: string) {
+  return currency in defaultAssetUSD && !stableAssets.has(currency);
+}
+
+function assetRateAge(rates: MarketRates, currency: string) {
+  return now() - (rates.assetSyncedAt?.[currency] ?? 0);
+}
+
+export function ratesNeedRefresh(rates: MarketRates) {
+  return Object.keys(defaultAssetUSD).some((asset) => volatileAsset(asset) && assetRateAge(rates, asset) > assetRefreshAfterSeconds);
+}
+
 export function payAmount(amount: number, from: string, to: string, rate: RateContext) {
+  const source = (from || rate.settings.currency).trim().toUpperCase();
+  const target = to.trim().toUpperCase();
+  if (source !== target) {
+    for (const currency of [source, target]) {
+      if (volatileAsset(currency) && assetRateAge(rate.rates, currency) > maxAssetRateAgeSeconds) {
+        throw new AppError(503, "errors.rate_stale", { asset: currency });
+      }
+    }
+  }
   const adjusted = convert(amount, from || rate.settings.currency, to, rate)
     .div(new Decimal(1).plus(new Decimal(rate.settings.rateAdjust).div(100)));
   return ceilAmount(adjusted);
@@ -214,14 +244,15 @@ export async function syncMarketRates(env: AppEnv): Promise<MarketRates> {
     out.messageKey = "settings.rate_error_fiat";
     out.syncedAt = current.syncedAt;
   }
-  try {
-    out.assetUSD = await fetchCryptoRates();
-    out.syncedAt = out.syncedAt || now();
-  } catch {
-    out.assetUSD = current.assetUSD;
-    out.messageKey = out.messageKey ?? "settings.rate_error_crypto";
-    out.syncedAt = out.syncedAt || current.syncedAt;
-  }
+  // Each price is kept or replaced on its own, with its own timestamp, so one missing ticker or one
+  // failing API does not discard the prices that did arrive.
+  const crypto = await fetchCryptoRates();
+  const fetched = Object.keys(crypto.rates);
+  const ts = now();
+  out.assetUSD = { ...current.assetUSD, ...crypto.rates };
+  out.assetSyncedAt = { ...current.assetSyncedAt, ...Object.fromEntries(fetched.filter(volatileAsset).map((asset) => [asset, ts])) };
+  if (crypto.failed.length) out.messageKey = out.messageKey ?? "settings.rate_error_crypto";
+  out.syncedAt = out.syncedAt || (fetched.length ? ts : current.syncedAt);
   await setConfig(env, "market_rates", JSON.stringify(out));
   memoryRates = { expiresAt: Date.now() + 60_000, snapshot: out };
   return out;
@@ -241,6 +272,7 @@ function parseMarketRates(value: string | null) {
     const parsed = JSON.parse(value) as Partial<MarketRates>;
     if (!parsed || typeof parsed !== "object") return defaultMarketRates();
     return {
+      assetSyncedAt: { ...(parsed.assetSyncedAt ?? {}) },
       assetUSD: { ...defaultAssetUSD, ...(parsed.assetUSD ?? {}) },
       fiatPerUSD: { ...defaultFiatPerUSD, ...(parsed.fiatPerUSD ?? {}) },
       messageKey: parsed.messageKey,
@@ -272,38 +304,42 @@ async function fetchFiatRates() {
 
 async function fetchCryptoRates() {
   const signal = AbortSignal.timeout(5000);
-  const [bybitResponse, tonResponse] = await Promise.all([
-    fetch("https://api.bybit.com/v5/market/tickers?category=spot", {
-      signal,
-      headers: { accept: "application/json" },
-    }),
-    fetch("https://api.coinbase.com/v2/exchange-rates?currency=TON", {
-      signal,
-      headers: { accept: "application/json" },
-    }),
-  ]);
-  if (!bybitResponse.ok || !tonResponse.ok) {
-    throw new Error(`crypto rates status ${bybitResponse.status}/${tonResponse.status}`);
-  }
-  const [bybit, ton] = await Promise.all([
-    bybitResponse.json<{
-      result?: { list?: Array<{ lastPrice?: string; symbol?: string }> };
-      retCode?: number;
-    }>(),
-    tonResponse.json<{ data?: { rates?: { USD?: string } } }>(),
-  ]);
+  const results = await Promise.allSettled([fetchBybitRates(signal), fetchTonRate(signal)]);
+  const rates: Record<string, number> = {};
+  for (const result of results) if (result.status === "fulfilled") Object.assign(rates, result.value);
+  const failed = Object.keys(defaultAssetUSD).filter((asset) => volatileAsset(asset) && !(rates[asset] > 0));
+  return { failed, rates };
+}
+
+async function fetchBybitRates(signal: AbortSignal) {
+  const response = await fetch("https://api.bybit.com/v5/market/tickers?category=spot", {
+    signal,
+    headers: { accept: "application/json" },
+  });
+  if (!response.ok) throw new Error(`crypto rates status ${response.status}`);
+  const bybit = await response.json<{
+    result?: { list?: Array<{ lastPrice?: string; symbol?: string }> };
+    retCode?: number;
+  }>();
   if (bybit.retCode !== 0 || !bybit.result?.list) throw new Error("crypto rates unavailable");
   const prices = new Map(bybit.result.list.map((ticker) => [ticker.symbol, Number(ticker.lastPrice)]));
-  const rates: Record<string, number> = { ...defaultAssetUSD, USDC: 1, USDT: 1 };
+  const rates: Record<string, number> = {};
   for (const [asset, symbol] of Object.entries(cryptoSymbols)) {
     const price = Number(prices.get(symbol));
-    if (!Number.isFinite(price) || price <= 0) throw new Error(`crypto rate missing: ${asset}`);
-    rates[asset] = price;
+    if (Number.isFinite(price) && price > 0) rates[asset] = price;
   }
-  const tonPrice = Number(ton.data?.rates?.USD);
-  if (!Number.isFinite(tonPrice) || tonPrice <= 0) throw new Error("crypto rate missing: GRAM");
-  rates.GRAM = tonPrice;
   return rates;
+}
+
+async function fetchTonRate(signal: AbortSignal) {
+  const response = await fetch("https://api.coinbase.com/v2/exchange-rates?currency=TON", {
+    signal,
+    headers: { accept: "application/json" },
+  });
+  if (!response.ok) throw new Error(`TON rate status ${response.status}`);
+  const ton = await response.json<{ data?: { rates?: { USD?: string } } }>();
+  const price = Number(ton.data?.rates?.USD);
+  return Number.isFinite(price) && price > 0 ? { GRAM: price } : {};
 }
 
 function convert(amount: number, from: string, to: string, rate: RateContext) {

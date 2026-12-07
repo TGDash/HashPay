@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   now: vi.fn(),
   run: vi.fn(),
   syncMarketRates: vi.fn(),
+  ratesNeedRefresh: vi.fn(),
 }));
 
 vi.mock("@/server/db", () => ({
@@ -35,7 +36,17 @@ vi.mock("@/server/services/orders/notifications", () => ({
 }));
 
 vi.mock("@/server/services/app/settings", () => ({
+  currentMarketRates: vi.fn(async () => ({})),
+  ratesNeedRefresh: mocks.ratesNeedRefresh,
   syncMarketRates: mocks.syncMarketRates,
+}));
+
+vi.mock("@/server/services/telegram/api", () => ({
+  upgradeWebhook: vi.fn(async () => undefined),
+}));
+
+vi.mock("@/server/services/auth/pin", () => ({
+  purgeLoginRequests: vi.fn(async () => undefined),
 }));
 
 import { handleNotifyQueue, runJobs } from "@/server/services/app/jobs";
@@ -50,6 +61,7 @@ beforeEach(() => {
   mocks.now.mockReturnValue(1234);
   mocks.run.mockResolvedValue({});
   mocks.syncMarketRates.mockResolvedValue(undefined);
+  mocks.ratesNeedRefresh.mockReturnValue(false);
 });
 
 describe("scheduled jobs", () => {
@@ -80,6 +92,19 @@ describe("scheduled jobs", () => {
     expect(mocks.checkChannels).toHaveBeenCalledWith(env, "error");
     expect(mocks.checkPendingPayments).toHaveBeenCalledWith(env);
     expect(mocks.all).toHaveBeenCalledWith(env, expect.stringContaining("SELECT id FROM notify"), 1234);
+  });
+
+  it("retries the rate sync every five minutes while a price is overdue", async () => {
+    const env = envWithQueue();
+
+    await runJobs(env, new Date("2026-07-04T08:05:00Z"));
+    expect(mocks.syncMarketRates).not.toHaveBeenCalled();
+
+    mocks.ratesNeedRefresh.mockReturnValue(true);
+    await runJobs(env, new Date("2026-07-04T08:06:00Z"));
+    expect(mocks.syncMarketRates).not.toHaveBeenCalled();
+    await runJobs(env, new Date("2026-07-04T08:10:00Z"));
+    expect(mocks.syncMarketRates).toHaveBeenCalledTimes(1);
   });
 
   it("still queues due notifications when a payment check stage fails", async () => {

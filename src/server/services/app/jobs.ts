@@ -3,16 +3,20 @@ import { migrateD1 } from "@/server/db/migrations";
 import { checkChannels } from "@/server/payments/channels";
 import { checkPendingPayments } from "@/server/services/orders/checkout";
 import { deliverNotify } from "@/server/services/orders/notifications";
-import { syncMarketRates } from "@/server/services/app/settings";
+import { currentMarketRates, ratesNeedRefresh, syncMarketRates } from "@/server/services/app/settings";
 import { upgradeWebhook } from "@/server/services/telegram/api";
 import { purgeLoginRequests } from "@/server/services/auth/pin";
 import type { AppEnv } from "@/server/types/env";
 
 const isTopOfHour = (time: Date) => time.getUTCMinutes() === 0;
+const isFiveMinuteMark = (time: Date) => time.getUTCMinutes() % 5 === 0;
 
 export async function runJobs(env: AppEnv, time = new Date()) {
   await migrateD1(env);
-  if (isTopOfHour(time)) await syncMarketRates(env).catch(() => undefined);
+  // Hourly, and every five minutes while a price is overdue, so a failed refresh is retried soon.
+  if (isTopOfHour(time) || (isFiveMinuteMark(time) && ratesNeedRefresh(await currentMarketRates(env)))) {
+    await syncMarketRates(env).catch(() => undefined);
+  }
   await upgradeWebhook(env).catch((error) => console.error("jobs:webhook_upgrade_failed", error));
   await purgeLoginRequests(env).catch((error) => console.error("jobs:login_purge_failed", error));
   const ts = now();

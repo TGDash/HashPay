@@ -114,6 +114,7 @@ export interface Settings {
   matchMax: number;
   matchMin: number;
   marketRates: {
+    assetSyncedAt?: Record<string, number>;
     assetUSD: Record<string, number>;
     fiatPerUSD: Record<string, number>;
     messageKey?: string;

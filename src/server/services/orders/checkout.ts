@@ -33,14 +33,23 @@ export async function checkoutData(env: AppEnv, orderId: string) {
   return {
     fastConfirm: rate.settings.fastConfirm,
     merchant: merchant ? { id: merchant.id, name: merchant.name } : { id: "INLINE", name: "Telegram" },
-    options: payments.filter((channel) => channel.status === "enabled").flatMap(paymentOptions).map((option) => ({
-      amount: payAmount(order.amount, order.currency, option.asset, rate),
-      asset: option.asset,
-      network: option.network,
-    })),
+    options: payments.filter((channel) => channel.status === "enabled").flatMap(paymentOptions).flatMap((option) => {
+      const amount = quote(order, option.asset, rate);
+      return amount == null ? [] : [{ amount, asset: option.asset, network: option.network }];
+    }),
     order: checkoutOrder(order, merchant),
     title: title || "HashPay",
   };
+}
+
+// An asset without a recent price is left out of checkout instead of being quoted from a stale one.
+function quote(order: Order, asset: string, rate: Awaited<ReturnType<typeof rateContext>>) {
+  try {
+    return payAmount(order.amount, order.currency, asset, rate);
+  } catch (error) {
+    if (error instanceof AppError && error.key === "errors.rate_stale") return null;
+    throw error;
+  }
 }
 
 export async function checkoutStatus(env: AppEnv, orderId: string) {
