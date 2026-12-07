@@ -130,9 +130,9 @@ D1 初始 schema 在 `src/server/db/d1/migrations/0001_init.sql`，后续迁移�
 ### 初始化
 
 1. 前端 `/setup` 调用 `/api/state` 检查 DB、Queue、Bot。
-2. 环境就绪后，前端提交公网 HTTPS 域名到 `/api/admin/setup`。
-3. `startTelegramSetup()` 写入 domain、bot_secret，刷新 Bot 信息并设置 webhook。
-4. 管理员访问 Bot 并发送任意消息，`bindSetupAdmin()` 写入默认设置、默认 Banner、Mini App 菜单，同步一次汇率，然后写入 `admin_id` 和 `admin_user`。
+2. 环境就绪后，前端提交公网 HTTPS 域名和 `TGBOT_TOKEN` 到 `/api/admin/setup`；`startSetup()` 用常量时间比较校验 Bot Token，证明调用者是部署者，否则返回 403 `errors.setup_token_invalid`。
+3. `startTelegramSetup()` 刷新 Bot 信息，`setupWebhook()` 设置 webhook（成功后才写入 bot_secret / bot_webhook_token），再写入 domain 和一次性绑定码 `setup_bind`（只存哈希，30 分钟有效），返回 `https://t.me/<bot>?start=<code>`。响应里不包含 webhook 地址或任何密钥。
+4. 管理员打开绑定链接并点击「开始」，Bot 收到 `/start <code>`；`bindSetupAdmin()` 用一条 `DELETE ... RETURNING` 消费绑定码、用 `INSERT ... ON CONFLICT DO NOTHING` 抢占 `admin_id`，然后写入 `admin_user` 和默认设置，最后才执行默认 Banner、汇率同步和 Mini App 菜单（失败只记日志）。其他消息不会绑定管理员。
 5. `admin_id` 是实例是否已安装的唯一指示；写入后再次提交 `/api/admin/setup` 会直接返回已初始化错误。
 6. 安装完成后进入后台走 Telegram Mini App 登录或浏览器 PIN 登录，不再通过 `/api/admin/setup` 签发 Session Cookie。
 
@@ -141,9 +141,9 @@ D1 初始 schema 在 `src/server/db/d1/migrations/0001_init.sql`，后续迁移�
 ### 登录
 
 - Telegram Mini App 登录走 `/api/admin/session/telegram`，使用 `validateWebAppInitData()` 校验 initData。
-- 浏览器 PIN 登录走 `/api/admin/session/pin` 创建 challenge，再由管理员在 Bot 中发送 `/login <pin>` 确认。
+- 浏览器 PIN 登录走 `/api/admin/session/pin`：服务端生成 8 位 PIN 和随机 challenge，以 `login_request:<pin 哈希>` 记录请求方 IP、国家和 User-Agent。管理员在 Bot 中发送 `/login <pin>` 后，Bot 展示这些信息并提供「允许 / 拒绝」按钮，只有点击允许才会批准。轮询 `GET /api/admin/session/pin/:pin?challenge=` 必须带上同一个 challenge，所以只看到 PIN 的人无法领取 Session。Cron 清理过期请求。
 - Session Cookie 名称为 `hashpay_session`，JWT 由 `APP_SECRET` 签名，有效期 7 天；无效或过期的 Token 返回 401 `errors.session_invalid`。
-- PIN 比较和消费在一条 SQL 内完成（`DELETE ... RETURNING`），确认过的 PIN 只能签发一次 Session，不再记录错误次数。
+- PIN 比较和消费在一条 SQL 内完成（`DELETE ... RETURNING`），批准过的请求只能签发一次 Session，不再记录错误次数；请求过期、被拒绝或不存在时返回 401 `errors.login_challenge_expired`，前端会自动换一个新 PIN。
 - `/api/admin/session/pin` 的两个接口由 `RATE_LIMIT` Workers Rate Limiting 按客户端 IP 限流，超限返回 429 `errors.rate_limited`。不按 PIN 计数，避免攻击者锁死管理员的浏览器登录；前端轮询遇到 429 跳过这一轮，不停止登录。
 - Admin 路由在 setup/session 之后统一 `requireAdmin()` 保护。
 
@@ -194,6 +194,7 @@ D1 初始 schema 在 `src/server/db/d1/migrations/0001_init.sql`，后续迁移�
 - Telegram 内选择资产和网络复用 `checkoutData()` 与 `selectTelegramPayment()`。
 - Telegram 订单重新选择网络时会刷新支付窗口；普通网页收银台不会自动刷新窗口。
 - Telegram 消息中的付款说明、检查付款按钮、审核入口和交易链接由 `server/services/telegram/bot.ts` 维护。
+- Webhook 同时校验路径里的 `bot_secret` 和 Telegram 的 `X-Telegram-Bot-Api-Secret-Token` 头（`bot_webhook_token`）。每次 `setupWebhook()`（初始化、重新绑定、修改域名）都会生成新的路径密钥和头部令牌；旧实例没有头部令牌时，Cron 的 `upgradeWebhook()` 会重新注册一次。
 
 ## 模块职责
 

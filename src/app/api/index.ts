@@ -22,12 +22,12 @@ function endpoints(options: ApiRequestOptions = {}) {
       get: () => get<AppState>("/api/state", options),
     },
     setup: {
-      submit: (domain: string) => post<{ domain: string }>("/api/admin/setup", { domain }, options),
+      submit: (domain: string, botToken: string) => post<{ bindUrl: string; domain: string }>("/api/admin/setup", { botToken, domain }, options),
     },
     session: {
       current: () => get<TelegramUser>("/api/admin/session", options),
       logout: () => del<{ ok: boolean }>("/api/admin/session", options),
-      createCode: (pin: string) => post<{ challenge: string; command: string; expiresAt: number }>("/api/admin/session/pin", { pin }, options),
+      createCode: () => post<{ challenge: string; command: string; expiresAt: number; pin: string }>("/api/admin/session/pin", {}, options),
       checkCode: (pin: string, challenge: string) =>
         get<{ authenticated: boolean; user?: TelegramUser }>(`/api/admin/session/pin/${id(pin)}?challenge=${id(challenge)}`, options),
       telegram: (initData: string) => post<TelegramUser & { setupRequired: boolean }>("/api/admin/session/telegram", { initData }, options),

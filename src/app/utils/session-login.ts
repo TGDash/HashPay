@@ -43,17 +43,11 @@ export function useSessionLogin(options: {
     pollTimer = undefined;
   }
 
-  function createLoginCode() {
-    const data = new Uint32Array(1);
-    crypto.getRandomValues(data);
-    return String(Math.floor((data[0] / 0x100000000) * 1000000)).padStart(6, "0");
-  }
-
   async function startCodeLogin() {
     stopPolling();
     try {
-      code.value = createLoginCode();
-      const result = await api.silent.session.createCode(code.value);
+      const result = await api.silent.session.createCode();
+      code.value = result.pin;
       challenge.value = result.challenge;
       command.value = result.command;
       expiresAt.value = result.expiresAt;
@@ -80,6 +74,11 @@ export function useSessionLogin(options: {
     } catch (error) {
       // Two login tabs on one IP can exceed the limit; skip this tick instead of giving up.
       if (error instanceof ApiError && error.status === 429) return;
+      // The request expired or the admin denied it: issue a fresh PIN instead of stopping.
+      if (error instanceof ApiError && error.key === "errors.login_challenge_expired") {
+        await startCodeLogin();
+        return;
+      }
       stopPolling();
       status.value = error instanceof Error ? error.message : appT("login.pin_check_failed");
     }

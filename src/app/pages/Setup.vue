@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { NButton } from "naive-ui";
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { NButton, NInput } from "naive-ui";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useRouter } from "vue-router";
 import AppIcon from "@/app/components/AppIcon.vue";
 import DomainInput from "@/app/components/DomainInput.vue";
@@ -16,6 +16,8 @@ const { t } = useI18n();
 const status = ref<Partial<AppState> | null>(null);
 const domain = ref("");
 const submittedDomain = ref("");
+const botToken = ref("");
+const bindUrl = ref("");
 const loading = ref<Loading>("");
 const polling = ref(false);
 const complete = ref(false);
@@ -26,8 +28,8 @@ const botReady = computed(() => ["admin", "domain", "ready"].includes(String(sta
 const canSetup = computed(() => botReady.value && !status.value?.db && !status.value?.queue);
 const setupUrl = computed(() => domain.value ? `https://${domain.value}` : "");
 const domainError = computed(() => domain.value && !isDomain(domain.value) ? t("setup.domain_invalid") : "");
-const setupStarted = computed(() => Boolean(submittedDomain.value && submittedDomain.value === domain.value));
-const botLink = computed(() => status.value?.username ? `https://t.me/${status.value.username}?start=start` : "");
+// The bind link carries a one-time code, so it exists only after this page submitted setup.
+const setupStarted = computed(() => Boolean(bindUrl.value && submittedDomain.value === domain.value));
 const checks = computed(() => [
   {
     detail: botDetail(),
@@ -64,10 +66,6 @@ async function load() {
     }
     status.value = next;
     domain.value = toDomain(next.domain || location.hostname);
-    if (next.domain) {
-      submittedDomain.value = domain.value;
-      startPolling();
-    }
   } catch (error) {
     status.value = {
       bot: "invalid",
@@ -83,10 +81,12 @@ async function load() {
 }
 
 async function submitSetup() {
-  if (complete.value || !canSetup.value || loading.value === "setup" || !isDomain(domain.value) || setupStarted.value) return;
+  if (complete.value || !canSetup.value || loading.value === "setup" || !isDomain(domain.value) || !botToken.value.trim()) return;
   loading.value = "setup";
   try {
-    await api.setup.submit(setupUrl.value);
+    const result = await api.setup.submit(setupUrl.value, botToken.value.trim());
+    botToken.value = "";
+    bindUrl.value = result.bindUrl;
     submittedDomain.value = domain.value;
     startPolling();
   } catch {
@@ -99,6 +99,7 @@ async function submitSetup() {
 function updateDomain(value: string) {
   domain.value = toDomain(value);
   submittedDomain.value = "";
+  bindUrl.value = "";
   complete.value = false;
   stopPolling();
 }
@@ -129,7 +130,6 @@ async function checkReady() {
 }
 
 onMounted(load);
-watch([domain, canSetup], () => { void submitSetup(); });
 onBeforeUnmount(() => {
   stopPolling();
 });
@@ -207,7 +207,20 @@ onBeforeUnmount(() => {
                 <strong>{{ t('setup.domain') }}</strong>
                 <DomainInput :model-value="domain" :disabled="loading === 'setup'" @update:model-value="updateDomain" />
                 <p v-if="domainError" class="muted is-error">{{ domainError }}</p>
-                <p v-else-if="loading === 'setup'" class="muted">{{ t('setup.domain_configuring') }}</p>
+                <template v-if="!setupStarted">
+                  <n-input
+                    v-model:value="botToken"
+                    type="password"
+                    show-password-on="click"
+                    autocomplete="off"
+                    :disabled="loading === 'setup'"
+                    :placeholder="t('setup.bot_token_placeholder')"
+                    @keyup.enter="submitSetup"
+                  />
+                  <p class="muted">{{ t('setup.bot_token_hint') }}</p>
+                  <n-button type="primary" :loading="loading === 'setup'" :disabled="!isDomain(domain) || !botToken.trim()" @click="submitSetup">{{ t('setup.submit') }}</n-button>
+                </template>
+                <p v-if="loading === 'setup'" class="muted">{{ t('setup.domain_configuring') }}</p>
               </div>
             </div>
             <div class="setup-step">
@@ -216,7 +229,7 @@ onBeforeUnmount(() => {
                 <strong>{{ t('setup.admin') }}</strong>
                 <p v-if="!setupStarted" class="muted">{{ t('setup.admin_need_domain') }}</p>
                 <template v-else>
-                  <a :href="botLink" target="_blank" rel="noreferrer">
+                  <a :href="bindUrl" target="_blank" rel="noreferrer">
                     <n-button type="primary">{{ t('setup.open_bot') }}</n-button>
                   </a>
                   <p class="muted">{{ polling ? t('setup.admin_send', { bot: status?.username || '' }) : t('setup.admin_waiting') }}</p>

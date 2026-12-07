@@ -21,6 +21,19 @@ export function sqliteEnv(extra: Partial<AppEnv> = {}) {
         sqlite.exec(sql);
         return { count: 1, duration: 0 };
       },
+      // D1 runs a batch as one transaction.
+      async batch(statements: Array<{ run: () => Promise<unknown> }>) {
+        sqlite.exec("BEGIN");
+        try {
+          const results = [];
+          for (const item of statements) results.push(await item.run());
+          sqlite.exec("COMMIT");
+          return results;
+        } catch (error) {
+          sqlite.exec("ROLLBACK");
+          throw error;
+        }
+      },
       prepare(sql: string) {
         let values: SQLInputValue[] = [];
         const statement = {

@@ -38,7 +38,7 @@ session.post("/telegram", json(async (c) => telegramLogin(c, await reqJson(c))))
 
 // Limit by IP, not by PIN: a PIN-wide counter would let anyone lock out the admin's browser login.
 session.use("/pin/*", rateLimit("login"));
-session.post("/pin", json(async (c) => createPin(c, await reqJson(c))));
+session.post("/pin", json((c) => createPin(c)));
 session.get("/pin/:pin", json((c) => consumePin(c, c.req.param("pin")!, c.req.query("challenge"))));
 app.route("/session", session);
 

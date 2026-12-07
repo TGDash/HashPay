@@ -1,5 +1,6 @@
-import { getConfig, setConfig } from "@/server/db";
+import { getConfig, getConfigs, setConfig, setConfigs } from "@/server/db";
 import { AppError } from "@/server/http/api";
+import { randomBase62 } from "@/server/utils/crypto";
 import { fetchText, reason } from "@/server/utils/http";
 import { ceilAmount } from "@/shared/amount";
 import type { Locale } from "@/shared/i18n";
@@ -76,20 +77,40 @@ export async function refreshBotInfo(env: AppEnv) {
   return bot;
 }
 
-export async function setupWebhook(env: AppEnv, domain: string, secret: string) {
+const webhookUpdates = ["message", "callback_query", "inline_query", "chosen_inline_result"];
+
+// Every registration draws a new path secret and a new header token. A value that leaked once
+// (a log line, a host the domain used to point at) stops working the next time the webhook is
+// set, and Telegram's secret_token header means the path alone no longer authenticates updates.
+// Both are stored only after Telegram accepted them, so a failed call leaves the working pair.
+export async function setupWebhook(env: AppEnv, domain: string, options: { dropPending?: boolean } = {}) {
+  const secret = randomBase62(32);
+  const token = randomBase62(64);
   const url = `${domain.replace(/\/$/, "")}/telegram/webhook/${secret}`;
   try {
-    await call(env, "setWebhook", { allowed_updates: ["message", "callback_query", "inline_query", "chosen_inline_result"], url });
+    await call(env, "setWebhook", {
+      allowed_updates: webhookUpdates,
+      ...(options.dropPending ? { drop_pending_updates: true } : {}),
+      secret_token: token,
+      url,
+    });
   } catch {
     throw new AppError(400, "errors.webhook_setup_failed");
   }
-  return url;
+  await setConfigs(env, { bot_secret: secret, bot_webhook_token: token });
+}
+
+// Instances bound before header tokens existed re-register once; this also replaces their path secret.
+export async function upgradeWebhook(env: AppEnv) {
+  if (!env.TGBOT_TOKEN) return;
+  const config = await getConfigs(env, ["admin_id", "bot_webhook_token", "domain"]);
+  if (!config.admin_id || !config.domain || config.bot_webhook_token) return;
+  await setupWebhook(env, config.domain);
 }
 
 export async function configureBotMiniApp(env: AppEnv) {
   const domain = await getConfig(env, "domain");
   if (!domain) throw new AppError(400, "errors.domain_missing");
-  const secret = await getConfig(env, "bot_secret");
   const url = `${domain.replace(/\/$/, "")}/admin`;
   try {
     await call(env, "setChatMenuButton", {
@@ -102,7 +123,7 @@ export async function configureBotMiniApp(env: AppEnv) {
   } catch {
     throw new AppError(400, "errors.miniapp_setup_failed");
   }
-  if (secret) await setupWebhook(env, domain, secret);
+  await setupWebhook(env, domain);
 }
 
 async function call<T = unknown>(env: AppEnv, method: string, body: Record<string, unknown> | FormData = {}) {

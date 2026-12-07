@@ -1,7 +1,7 @@
 import type { Context } from "hono";
 import { AppError } from "@/server/http/api";
 import { getConfig } from "@/server/db";
-import { createLoginChallenge, consumeLoginPin, requireInstalledAdmin } from "@/server/services/auth/pin";
+import { consumeLoginPin, createLoginRequest, requireInstalledAdmin } from "@/server/services/auth/pin";
 import { clearSessionCookie, setSessionCookie, signSession } from "@/server/services/auth/session";
 import { validateWebAppInitData } from "@/server/services/auth/telegram";
 import type { HonoEnv } from "@/server/types/env";
@@ -19,9 +19,12 @@ export async function telegramLogin(c: Context<HonoEnv>, body: Record<string, un
   return { ...user, setupRequired: false };
 }
 
-export function createPin(c: Context<HonoEnv>, body: Record<string, unknown>) {
-  if (typeof body.pin !== "string") throw new AppError(400, "errors.login_pin_missing");
-  return createLoginChallenge(c.env, body.pin);
+export function createPin(c: Context<HonoEnv>) {
+  return createLoginRequest(c.env, {
+    country: (c.req.header("cf-ipcountry") ?? "").slice(0, 8),
+    ip: (c.req.header("cf-connecting-ip") ?? "").slice(0, 64),
+    userAgent: (c.req.header("user-agent") ?? "").slice(0, 200),
+  });
 }
 
 export async function consumePin(c: Context<HonoEnv>, pin: string, challenge?: string) {

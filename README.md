@@ -88,7 +88,7 @@ HashPay 是一款运行在 Cloudflare Wokers 上的加密货币收款网关。
 
 <img src="https://github.com/TGDash/HashPay/raw/main/images/setup.png" alt="Index" width="50%">
 
-然后你就可以为 workers 配置域名，然后访问页面以开始配置。
+然后你就可以为 workers 配置域名，然后访问页面以开始配置。初始化时需要填写一次 `TGBOT_TOKEN` 以证明你是部署者，再通过页面给出的链接在 Telegram 中点击「开始」绑定管理员账号。
 
 ## 💻 本地开发
 

@@ -2,9 +2,9 @@ import { Bot, InlineKeyboard, webhookCallback } from "grammy";
 import type { Context as GrammyContext } from "grammy";
 import type { UserFromGetMe } from "grammy/types";
 import type { Context } from "hono";
-import { getConfig, jsonParseObject, now } from "@/server/db";
+import { getConfig, getConfigs, jsonParseObject, now } from "@/server/db";
 import { AppError } from "@/server/http/api";
-import { confirmLoginPin } from "@/server/services/auth/pin";
+import { approveLoginRequest, denyLoginRequest, findLoginRequest } from "@/server/services/auth/pin";
 import { createTelegramOrder, deleteOrder } from "@/server/services/orders/create";
 import { checkoutData, checkPublicOrderPayment, confirmOrder, selectTelegramPayment } from "@/server/services/orders/checkout";
 import { getOrder } from "@/server/services/orders/repository";
@@ -58,22 +58,50 @@ export async function createBot(env: AppEnv) {
     });
   });
 
+  // Approval is a separate tap on a message that says who asked, so the admin can refuse a login
+  // they did not start (for example a "/login" command someone else sent them to paste).
   bot.command("login", async (ctx) => {
     const locale = telegramLocale(ctx);
     const from = ctx.from;
     if (!from || !await isAdmin(env, from.id)) return;
     const pin = typeof ctx.match === "string" ? ctx.match.trim() : "";
-    try {
-      await confirmLoginPin(env, pin, {
+    const request = await findLoginRequest(env, pin).catch(() => null);
+    if (!request) {
+      await ctx.reply(t(locale, "telegram.login_invalid"));
+      return;
+    }
+    await ctx.reply(t(locale, "telegram.login_request", {
+      agent: request.userAgent || "-",
+      country: request.country || "-",
+      ip: request.ip || "-",
+      time: telegramTime(Date.now() / 1000, locale),
+    }), {
+      reply_markup: new InlineKeyboard()
+        .text(t(locale, "telegram.login_approve"), `login:approve:${pin}`)
+        .text(t(locale, "telegram.login_deny"), `login:deny:${pin}`),
+    });
+  });
+
+  bot.callbackQuery(/^login:(approve|deny):(\d{8})$/, async (ctx) => {
+    const locale = telegramLocale(ctx);
+    const from = ctx.from;
+    if (!from || !await isAdmin(env, from.id)) return;
+    const [, action, pin] = ctx.match;
+    let text = t(locale, "telegram.login_denied");
+    if (action === "approve") {
+      const approved = await approveLoginRequest(env, pin, {
         firstName: from.first_name || "",
         id: from.id,
         lastName: from.last_name || "",
       });
-    } catch {
-      await ctx.reply(t(locale, "telegram.login_invalid"));
-      return;
+      text = approved
+        ? t(locale, "telegram.login_confirmed", { time: telegramTime(Date.now() / 1000, locale) })
+        : t(locale, "telegram.login_invalid");
+    } else {
+      await denyLoginRequest(env, pin);
     }
-    await ctx.reply(t(locale, "telegram.login_confirmed", { time: telegramTime(Date.now() / 1000, locale) }));
+    await answerCallback(ctx);
+    await ctx.editMessageText(text).catch((error) => console.warn("telegram:login_edit_failed", error));
   });
 
   bot.callbackQuery(/^check:(.+)$/, async (ctx) => {
@@ -477,8 +505,15 @@ async function qrUrl(env: AppEnv, orderId: string, snapshot: PaymentSnapshot) {
 
 export async function handleTelegramWebhook(c: Context<HonoEnv>) {
   const secret = c.req.param("secret");
-  const expected = await getConfig(c.env, "bot_secret");
+  const config = await getConfigs(c.env, ["bot_secret", "bot_webhook_token"]);
+  const expected = config.bot_secret;
   if (!expected || !timingSafeEqualString(expected, secret ?? "")) throw new AppError(404, "errors.webhook_not_found");
+  // Telegram sends the registered secret_token in this header. Only instances registered before
+  // header tokens existed lack one, and the cron re-registers those within a minute.
+  const token = config.bot_webhook_token;
+  if (token && !timingSafeEqualString(token, c.req.header("x-telegram-bot-api-secret-token") ?? "")) {
+    throw new AppError(404, "errors.webhook_not_found");
+  }
   const bot = await createBot(c.env);
   await bot.init();
   botInfos.set(botToken(c.env), bot.botInfo);
