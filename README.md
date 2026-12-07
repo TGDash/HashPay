@@ -156,6 +156,7 @@ npm run deploy:dry
 
 - **公钥**保存在 HashPay，用于验证商户请求签名，并加密回调通知。
 - **私钥**只在创建或轮换时显示一次，由商户自行保存，用于请求签名和回调解密。
+- **回调验签公钥**是 HashPay 自己的公钥，所有商户共用，显示在商户详情中，也可通过 `GET /api/merchant/callback-key` 获取。请保存到商户系统中，用来校验回调签名。
 
 错误响应统一为：
 
@@ -270,6 +271,8 @@ X-Signature: <base64-rsa-sha256-signature>
 | `X-HashPay-Merchant` | 商户 ID |
 | `X-HashPay-Timestamp` | 投递时的 Unix 秒时间戳 |
 | `X-HashPay-Encryption` | 加密算法，固定为 `RSA-OAEP-256+A256GCM` |
+| `X-HashPay-Notify-Id` | 通知 ID，重试时不变，手动重发时为新 ID |
+| `X-HashPay-Signature` | Base64 RSA-SHA256（PKCS#1 v1.5）签名，由 HashPay 回调验签公钥验证 |
 
 **请求体**为 JSON 格式的加密信封：
 
@@ -289,7 +292,24 @@ X-Signature: <base64-rsa-sha256-signature>
 3. 解密后的明文是 JSON，包含 `timestamp` 和 `payload`。
 4. `payload` 包含 `orderId`、`merchantNo`、`amount`、`currency`、`status` 和 `payment` 快照。
 
-商户系统应校验时间戳窗口，并在处理成功后返回 HTTP 2xx。失败时 HashPay 最多重试 8 次，间隔逐次递增。
+**验签（必须）：**
+
+签名原文为 `X-HashPay-Timestamp`、`X-HashPay-Notify-Id` 和原始请求体用换行符 `\n` 连接（三行）：
+
+```text
+<timestamp>
+<notify-id>
+<raw-body>
+```
+
+商户公钥是公开的，任何拿到它的人都能构造出可以正常解密的信封，所以**只解密不验签的回调不可信**。请先用回调验签公钥校验签名，再解密：
+
+```php
+$signed = $_SERVER['HTTP_X_HASHPAY_TIMESTAMP'] . "\n" . $_SERVER['HTTP_X_HASHPAY_NOTIFY_ID'] . "\n" . file_get_contents('php://input');
+$ok = openssl_verify($signed, base64_decode($_SERVER['HTTP_X_HASHPAY_SIGNATURE']), $hashpayCallbackPublicKey, OPENSSL_ALGO_SHA256) === 1;
+```
+
+商户系统应校验时间戳窗口、按通知 ID 去重，并在处理成功后返回 HTTP 2xx。失败时 HashPay 最多重试 8 次，间隔逐次递增。发货前也可以再用签名的 `GET /api/order/:orderId` 确认订单状态。
 
 #### 易支付兼容（Ezfp）
 

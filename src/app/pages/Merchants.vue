@@ -23,6 +23,7 @@ const { t } = useI18n();
 const merchants = ref<Merchant[]>([]);
 const credential = ref<{ key: string; merchantId: string; mode: AuthMode } | null>(null);
 const loading = ref(false);
+const callbackKey = ref("");
 const form = reactive<MerchantForm>({ callback: "", name: "", status: "enabled", type: "website" });
 
 const typeOptions = computed<Array<{ description: string; label: string; value: Merchant["type"] }>>(() => [
@@ -76,7 +77,9 @@ async function run(action: () => Promise<void>) {
 }
 
 async function load() {
-  merchants.value = await api.merchants.list();
+  const [list, key] = await Promise.all([api.merchants.list(), api.silent.merchants.callbackKey().catch(() => null)]);
+  merchants.value = list;
+  callbackKey.value = key?.publicKey ?? "";
   syncForm();
 }
 
@@ -293,6 +296,17 @@ onMounted(() => run(load));
                   :type="currentMode === 'rsa' ? 'textarea' : 'text'"
                   :autosize="currentMode === 'rsa' ? { minRows: 5, maxRows: 10 } : undefined"
                 />
+              </div>
+              <div v-if="current && currentMode === 'rsa' && callbackKey" class="form-field-block">
+                <span class="field-label">{{ t('merchant.callback_public_key') }}</span>
+                <n-input
+                  :value="callbackKey"
+                  :input-props="{ style: { overflowWrap: 'normal', whiteSpace: 'pre' }, wrap: 'off' }"
+                  readonly
+                  type="textarea"
+                  :autosize="{ minRows: 5, maxRows: 10 }"
+                />
+                <p class="muted">{{ t('merchant.callback_public_key_hint') }}</p>
               </div>
             </div>
           </div>

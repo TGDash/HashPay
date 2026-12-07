@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { deliverNotify } from "@/server/services/orders/notifications";
-import { decryptCallbackEnvelope, type CallbackEnvelope } from "@/server/utils/crypto";
+import { callbackPublicKey, deliverNotify } from "@/server/services/orders/notifications";
+import { decryptCallbackEnvelope, verifyRsaSha256, type CallbackEnvelope } from "@/server/utils/crypto";
 import { generateRsaKeyPair } from "@/server/utils/crypto";
 import { signEzfp } from "@/server/services/merchants/ezfp";
 import type { AppEnv } from "@/server/types/env";
@@ -96,6 +96,37 @@ describe("notify", () => {
     expect(decrypted).toEqual({ payload: { ok: true }, timestamp: 1800 });
   });
 
+  it("signs encrypted callbacks with the gateway key so a holder of the merchant public key cannot forge them", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_800_000);
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("", { status: 200 }));
+    const pair = await generateRsaKeyPair();
+    const state = notifyEnv({
+      attempts: 0,
+      callback: "https://merchant.test/callback",
+      merchant: "merchant-a",
+      payload_json: "{\"ok\":true}",
+      authKey: pair.publicKeyPem,
+      status: "pending",
+    });
+
+    await deliverNotify(state.env, 12);
+    await deliverNotify(state.env, 13);
+
+    const { publicKey } = await callbackPublicKey(state.env);
+    for (const [index, notifyId] of [12, 13].entries()) {
+      const [, init] = fetchMock.mock.calls[index] as unknown as [string, RequestInit];
+      const headers = new Headers(init.headers);
+      const signed = `1800\n${notifyId}\n${String(init.body)}`;
+      expect(headers.get("x-hashpay-notify-id")).toBe(String(notifyId));
+      await expect(verifyRsaSha256(publicKey, headers.get("x-hashpay-signature")!, signed)).resolves.toBe(true);
+      await expect(verifyRsaSha256(publicKey, headers.get("x-hashpay-signature")!, signed.replace("1800", "1801"))).resolves.toBe(false);
+    }
+    // The gateway key is created once and kept, and only its public half is exposed.
+    expect(publicKey).toContain("BEGIN PUBLIC KEY");
+    expect(state.configs.get("callback_signing_key")).not.toContain("BEGIN PRIVATE KEY");
+  });
+
   it("delivers Ezfp callbacks as signed GET requests and requires success", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(1_800_000);
@@ -177,7 +208,9 @@ function notifyEnv(row: {
   status: string;
 }) {
   const runs: Array<{ params: unknown[]; sql: string }> = [];
+  const configs = new Map<string, string>();
   const env = {
+    APP_SECRET: "test-secret",
     DB: {
       prepare(sql: string) {
         let values: unknown[] = [];
@@ -187,6 +220,10 @@ function notifyEnv(row: {
             return this;
           },
           async first() {
+            if (sql.includes("SELECT value FROM configs")) {
+              const value = configs.get(String(values[0]));
+              return value === undefined ? null : { value };
+            }
             if (sql.includes("FROM notify")) {
               if (sql.includes("status IN") && row.status !== "pending" && row.status !== "retry") return null;
               return row;
@@ -194,6 +231,10 @@ function notifyEnv(row: {
             return null;
           },
           async run() {
+            if (sql.includes("INSERT INTO configs")) {
+              if (!configs.has(String(values[0]))) configs.set(String(values[0]), String(values[1]));
+              return {};
+            }
             runs.push({ params: values, sql });
             return {};
           },
@@ -201,5 +242,5 @@ function notifyEnv(row: {
       },
     },
   } as unknown as AppEnv;
-  return { env, runs };
+  return { configs, env, runs };
 }

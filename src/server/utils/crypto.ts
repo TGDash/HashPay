@@ -68,6 +68,17 @@ export async function verifyRsaSha256(publicKeyPem: string, signatureBase64: str
   );
 }
 
+export async function signRsaSha256(privateKeyPem: string, payload: string) {
+  const privateKey = await crypto.subtle.importKey(
+    "pkcs8",
+    pemBody(privateKeyPem, "PRIVATE KEY"),
+    { hash: "SHA-256", name: "RSASSA-PKCS1-v1_5" },
+    false,
+    ["sign"],
+  );
+  return base64Bytes(new Uint8Array(await crypto.subtle.sign({ name: "RSASSA-PKCS1-v1_5" }, privateKey, encoder.encode(payload))));
+}
+
 export async function encryptCallbackEnvelope(publicKeyPem: string, payload: string): Promise<CallbackEnvelope> {
   const publicKey = await importRsaOaepKey("spki", publicKeyPem, "PUBLIC KEY", ["encrypt"]);
   const contentKey = await crypto.subtle.generateKey({ length: 256, name: "AES-GCM" }, true, ["encrypt"]);

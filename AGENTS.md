@@ -188,7 +188,8 @@ D1 初始 schema 在 `src/server/db/d1/migrations/0001_init.sql`，后续迁移�
 1. `markPaid()` 调用 `createNotify()`。
 2. notify payload 包含订单号、商户单号、金额、币种、状态和 payment 快照。
 3. 如果订单没有 callback，则不创建通知。
-4. `deliverNotify()` 使用商户公钥将 `{ timestamp, payload }` 加密为 JSON 信封，POST 到 callback，并附带 `X-HashPay-Merchant`、`X-HashPay-Timestamp`、`X-HashPay-Encryption`；失败最多重试 8 次，`next_run_at` 按 attempts 分钟递增。
+4. `deliverNotify()` 使用商户公钥将 `{ timestamp, payload }` 加密为 JSON 信封，POST 到 callback，并附带 `X-HashPay-Merchant`、`X-HashPay-Timestamp`、`X-HashPay-Encryption`、`X-HashPay-Notify-Id` 和 `X-HashPay-Signature`；失败最多重试 8 次，`next_run_at` 按 attempts 分钟递增。
+4a. 签名使用网关自己的 RSA 密钥（`callback_signing_key`，首次投递时生成，私钥经 `encryptSecret()` 加密保存），签名原文为 `timestamp\nnotifyId\nbody`。公钥通过公开接口 `GET /api/merchant/callback-key` 和后台商户详情提供。只加密不签名的回调可以被任何持有商户公钥的人伪造。
 5. 后台可对已支付订单手动重发通知。
 
 ### Telegram 收款

@@ -1,7 +1,7 @@
-import { jsonParseObject, now, one, run } from "@/server/db";
+import { getConfig, jsonParseObject, now, one, run } from "@/server/db";
 import { AppError } from "@/server/http/api";
 import { getOrder, type Order } from "@/server/services/orders/repository";
-import { encryptCallbackEnvelope } from "@/server/utils/crypto";
+import { decryptSecret, encryptCallbackEnvelope, encryptSecret, generateRsaKeyPair, signRsaSha256 } from "@/server/utils/crypto";
 import { fetchText } from "@/server/utils/http";
 import { ezfpContext, ezfpNotification, signedEzfpUrl } from "@/server/services/merchants/ezfp";
 import type { AppEnv } from "@/server/types/env";
@@ -66,7 +66,7 @@ export async function deliverNotify(env: AppEnv, notifyId: number) {
   }
   const send = notify.merchantType === "ezfp"
     ? sendEzfp(notify.callback, { currency: notify.currency, description: notify.description, id: notify.orderId, merchantNo: notify.merchantNo, payment: notify.payment }, notify.merchant, notify.authKey)
-    : sendEncrypted(notify.callback, notify.payload_json, notify.merchant, notify.authKey);
+    : sendEncrypted(env, notifyId, notify.callback, notify.payload_json, notify.merchant, notify.authKey);
   // A delivery resolves to null on success or to the reason it failed.
   const error = await send.catch((failure) => failure instanceof Error ? failure.message : "Notify request failed");
   if (error) {
@@ -84,14 +84,44 @@ async function sendEzfp(callback: string, order: Pick<Order, "currency" | "descr
   return text.trim().toLowerCase() === "success" ? null : `Unexpected response: ${text.trim().slice(0, 200) || "(empty)"}`;
 }
 
-async function sendEncrypted(callback: string, payload: string, merchant: string, publicKey: string) {
+const callbackKeyConfig = "callback_signing_key";
+
+// The gateway's own RSA key for signing callbacks, created on first use. Encryption to the merchant's
+// public key hides the payload but proves nothing about the sender (anyone holding that public key can
+// build a valid envelope), so merchants verify this signature against the gateway public key they pinned.
+async function callbackSigningKey(env: AppEnv): Promise<{ privateKeyPem: string; publicKeyPem: string }> {
+  const stored = jsonParseObject<{ privateKey?: string; publicKey?: string }>(await getConfig(env, callbackKeyConfig), {});
+  if (stored.privateKey && stored.publicKey) {
+    return { privateKeyPem: await decryptSecret(env, stored.privateKey), publicKeyPem: stored.publicKey };
+  }
+  const pair = await generateRsaKeyPair();
+  // Two first deliveries may race; whichever key was stored first wins and both use it.
+  await run(
+    env,
+    "INSERT INTO configs(key, value, updated_at) VALUES(?, ?, ?) ON CONFLICT(key) DO NOTHING",
+    callbackKeyConfig,
+    JSON.stringify({ privateKey: await encryptSecret(env, pair.privateKeyPem), publicKey: pair.publicKeyPem }),
+    now(),
+  );
+  return callbackSigningKey(env);
+}
+
+export async function callbackPublicKey(env: AppEnv) {
+  return { algorithm: "RSA-SHA256", publicKey: (await callbackSigningKey(env)).publicKeyPem };
+}
+
+async function sendEncrypted(env: AppEnv, notifyId: number, callback: string, payload: string, merchant: string, publicKey: string) {
   const timestamp = now();
+  const body = JSON.stringify(await encryptCallbackEnvelope(publicKey, JSON.stringify({ payload: jsonParseObject(payload, {}), timestamp })));
+  const { privateKeyPem } = await callbackSigningKey(env);
   const { res } = await fetchText(callback, {
-    body: JSON.stringify(await encryptCallbackEnvelope(publicKey, JSON.stringify({ payload: jsonParseObject(payload, {}), timestamp }))),
+    body,
     headers: {
       "content-type": "application/json",
       "x-hashpay-encryption": "RSA-OAEP-256+A256GCM",
       "x-hashpay-merchant": merchant,
+      "x-hashpay-notify-id": String(notifyId),
+      "x-hashpay-signature": await signRsaSha256(privateKeyPem, `${timestamp}\n${notifyId}\n${body}`),
       "x-hashpay-timestamp": String(timestamp),
     },
     method: "POST",

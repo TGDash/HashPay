@@ -2,10 +2,14 @@ import { Hono } from "hono";
 import { AppError } from "@/server/http/api";
 import { requireSignedMerchant } from "@/server/services/merchants";
 import { createMerchantOrder } from "@/server/services/orders/create";
+import { callbackPublicKey } from "@/server/services/orders/notifications";
 import { getOrder, merchantOrderSummary, publicOrder } from "@/server/services/orders/repository";
 import type { HonoEnv } from "@/server/types/env";
 
 const app = new Hono<HonoEnv>();
+
+// Public on purpose: merchants pin this key once and verify X-HashPay-Signature on callbacks with it.
+app.get("/merchant/callback-key", async (c) => c.json(await callbackPublicKey(c.env)));
 
 app.post("/merchant/new", async (c) => {
   const body = await c.req.text();

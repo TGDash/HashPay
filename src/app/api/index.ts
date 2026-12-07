@@ -69,6 +69,7 @@ function endpoints(options: ApiRequestOptions = {}) {
     },
     merchants: {
       list: () => get<Merchant[]>("/api/admin/merchants", options),
+      callbackKey: () => get<{ algorithm: string; publicKey: string }>("/api/merchant/callback-key", options),
       create: (input: MerchantInput) => post<{ credential: string; merchant: Merchant }>("/api/admin/merchants", input, options),
       update: (merchantId: string, input: MerchantInput) =>
         put<{ credential?: string; merchant: Merchant }>(`/api/admin/merchants/${id(merchantId)}`, input, options),
